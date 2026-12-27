@@ -2,9 +2,11 @@
 
 Stores and queries users, articles and reading records across two MongoDB servers, with Redis caches, media files in HDFS and a web interface.
 
+The [system manual](docs/manual.pdf) explains installation, configuration, the web interface, the API and troubleshooting in detail.
+
 ## Requirements
 
-- Linux with Docker and Docker Compose v2
+- Linux with Git, Docker and Docker Compose v2
 - 16 GB of memory
 - 5 GB of free disk for a small dataset, 40 GB for the full 10G one
 - Free ports: 8000, 27017, 27018, 6379, 6380, 9870, 14000
@@ -14,6 +16,8 @@ There is no login: run it on a trusted network only.
 ## Install
 
 ```bash
+git clone https://github.com/agaillardlafargue/DDBS-Project.git
+cd DDBS-Project
 cp .env.example .env
 docker compose up -d --wait     # the first start takes several minutes
 scripts/init-schema.sh          # creates the tables
