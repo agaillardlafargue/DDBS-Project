@@ -1,0 +1,204 @@
+# Distributed data center: two MongoDB servers, one Redis cache per server, HDFS for media.
+#
+# Placement rules:
+#   DBMS1 = Beijing users and their reads, science articles, daily ranks
+#   DBMS2 = Hong Kong users and their reads, science + technology articles, weekly/monthly ranks
+#
+# Start:  docker compose up -d   (then open http://localhost:8000/)
+# Status: docker compose ps
+
+name: ddbs
+
+x-mongo: &mongo
+  image: mongo:7.0
+  restart: unless-stopped
+  networks: [ddbs]
+  # WiredTiger cache is capped at 2 GB in the command; the limit leaves room for connections and sorts.
+  mem_limit: 3g
+
+x-redis: &redis
+  image: redis:7.2-alpine
+  restart: unless-stopped
+  networks: [ddbs]
+  command: ["redis-server", "--maxmemory", "512mb", "--maxmemory-policy", "allkeys-lru", "--save", ""]
+  mem_limit: 768m
+  healthcheck:
+    test: ["CMD", "redis-cli", "ping"]
+    interval: 5s
+    timeout: 3s
+    retries: 10
+
+# Settings that depend on the dataset size, set in .env (see .env.example).
+x-hadoop-env: &hadoop-env
+  # Copies of each file written to HDFS: 2 for the sample, 1 for the full dataset.
+  HDFS-SITE.XML_dfs.replication: ${HDFS_REPLICATION:-2}
+  # Java heap of each HDFS process.
+  HADOOP_HEAPSIZE_MAX: ${HDFS_HEAP:-512m}
+
+x-hadoop: &hadoop
+  image: apache/hadoop:3.4.1
+  restart: unless-stopped
+  networks: [ddbs]
+  env_file: ./hadoop.env
+  environment: *hadoop-env
+  # Java heap plus JVM overhead.
+  mem_limit: 1g
+  # The image's default "hadoop" user cannot write to freshly created named volumes.
+  user: root
+
+services:
+  # ---------------------------------------------------------------- DBMS1
+  # Each MongoDB server is a single-member replica set. That enables multi-document
+  # transactions now, and lets us add a hot standby member later without changing clients.
+  mongo-dbms1:
+    <<: *mongo
+    hostname: mongo-dbms1
+    command: ["mongod", "--replSet", "rs-dbms1", "--bind_ip_all", "--wiredTigerCacheSizeGB", "2"]
+    ports: ["27017:27017"]
+    volumes: [mongo-dbms1-data:/data/db]
+    healthcheck:
+      # Initiates the replica set on first start, then just reports its status.
+      test: ["CMD", "mongosh", "--quiet", "--eval",
+             "try { rs.status().ok } catch (e) { rs.initiate({_id: 'rs-dbms1', members: [{_id: 0, host: 'mongo-dbms1:27017'}]}).ok }"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+      start_period: 10s
+
+  redis-dbms1:
+    <<: *redis
+    hostname: redis-dbms1
+    ports: ["6379:6379"]
+
+  # ---------------------------------------------------------------- DBMS2
+  mongo-dbms2:
+    <<: *mongo
+    hostname: mongo-dbms2
+    command: ["mongod", "--replSet", "rs-dbms2", "--bind_ip_all", "--wiredTigerCacheSizeGB", "2"]
+    ports: ["27018:27017"]
+    volumes: [mongo-dbms2-data:/data/db]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval",
+             "try { rs.status().ok } catch (e) { rs.initiate({_id: 'rs-dbms2', members: [{_id: 0, host: 'mongo-dbms2:27017'}]}).ok }"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+      start_period: 10s
+
+  redis-dbms2:
+    <<: *redis
+    hostname: redis-dbms2
+    ports: ["6380:6379"]
+
+  # ---------------------------------------------------------------- HDFS (shared media storage)
+  namenode:
+    <<: *hadoop
+    hostname: namenode
+    command: ["hdfs", "namenode"]
+    environment:
+      <<: *hadoop-env
+      # Formats the namenode on first start only (when this directory does not exist yet).
+      ENSURE_NAMENODE_DIR: /hadoop/dfs/name
+    ports: ["9870:9870"]   # web UI
+    volumes:
+      - namenode-data:/hadoop/dfs
+      # Generated dataset, read-only, so media can be uploaded with `hdfs dfs -put /dataset/...`.
+      - ${DATASET_DIR:-./dataset}:/dataset:ro
+    healthcheck:
+      test: ["CMD", "hdfs", "dfsadmin", "-safemode", "get"]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+      start_period: 20s
+
+  datanode1:
+    <<: *hadoop
+    hostname: datanode1
+    command: ["hdfs", "datanode"]
+    volumes: [datanode1-data:/hadoop/dfs]
+    depends_on:
+      namenode: { condition: service_healthy }
+
+  datanode2:
+    <<: *hadoop
+    hostname: datanode2
+    command: ["hdfs", "datanode"]
+    volumes: [datanode2-data:/hadoop/dfs]
+    depends_on:
+      namenode: { condition: service_healthy }
+
+  # HTTP gateway to HDFS. Unlike WebHDFS on the namenode, it streams file contents
+  # itself instead of redirecting to a datanode, which programs outside Docker
+  # (the API on the host) cannot reach. The API serves the media through it.
+  httpfs:
+    <<: *hadoop
+    hostname: httpfs
+    command: ["hdfs", "httpfs"]
+    ports: ["14000:14000"]
+    depends_on:
+      namenode: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:14000/webhdfs/v1/?op=GETFILESTATUS&user.name=root"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+
+  # ---------------------------------------------------------------- application
+  # The API, which also serves the web interface: http://localhost:8000/
+  # Rebuild after changing the code: docker compose up -d --build app
+  # To run the API on the host instead (development): docker compose stop app
+  app:
+    # Host network for the build, so npm and pip work even when a VPN blocks DNS from containers.
+    build: { context: ., dockerfile: docker/app.Dockerfile, network: host }
+    hostname: app
+    restart: unless-stopped
+    networks: [ddbs]
+    ports: ["${APP_PORT:-8000}:8000"]
+    mem_limit: 512m
+    environment:
+      DBMS1_URI: mongodb://mongo-dbms1:27017/?directConnection=true
+      DBMS2_URI: mongodb://mongo-dbms2:27017/?directConnection=true
+      DBMS1_CACHE_URI: redis://redis-dbms1:6379
+      DBMS2_CACHE_URI: redis://redis-dbms2:6379
+      HDFS_URL: http://httpfs:14000
+      HDFS_NAMENODE: namenode:9870
+      DB_NAME: ${DB_NAME:-ddbs}
+      CACHE_ENABLED: ${CACHE_ENABLED:-1}
+    depends_on:
+      mongo-dbms1: { condition: service_healthy }
+      mongo-dbms2: { condition: service_healthy }
+      redis-dbms1: { condition: service_healthy }
+      redis-dbms2: { condition: service_healthy }
+      httpfs: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/openapi.json', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  # ---------------------------------------------------------------- command-line tools
+  # Not started by `docker compose up`. Run with: docker compose run --rm tools python -m ddbs.<tool> ...
+  tools:
+    # Host network for the build, so pip works even when a VPN blocks DNS from containers.
+    build: { context: ., dockerfile: docker/tools.Dockerfile, network: host }
+    profiles: [tools]
+    networks: [ddbs]
+    volumes:
+      - .:/app:ro
+      - ${DATASET_DIR:-./dataset}:/dataset:ro
+    environment:
+      HDFS_REPLICATION: ${HDFS_REPLICATION:-2}
+      PYTHONUNBUFFERED: "1"
+
+networks:
+  ddbs:
+    name: ddbs
+
+volumes:
+  mongo-dbms1-data:
+  mongo-dbms2-data:
+  namenode-data:
+  datanode1-data:
+  datanode2-data:

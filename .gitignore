@@ -1,0 +1,26 @@
+# Data generator archive and its extracted content
+*.rar
+db-generation
+bbc_news_texts/
+/image/
+/video/
+
+# Generated dataset
+articles/
+user.dat
+article.dat
+read.dat
+user.sql
+article.sql
+user_read.sql
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Local secrets
+.env
+
+# Generated dataset folder (mounted into HDFS namenode)
+dataset/
